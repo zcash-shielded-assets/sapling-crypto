@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use blake2b_simd::{Hash as Blake2bHash, Params as Blake2bParams};
 use ff::PrimeField;
 use memuse::DynamicUsage;
-use rand_core::RngCore;
+use rand_core::Rng;
 
 use zcash_note_encryption::{
     note_bytes::{NoteBytes, NoteBytesData},
@@ -43,6 +43,18 @@ use crate::{
 use super::note::ExtractedNoteCommitment;
 
 pub use crate::keys::{PreparedEphemeralPublicKey, PreparedIncomingViewingKey};
+
+/// The byte encoding of a Sapling note plaintext.
+pub type NotePlaintextBytes = NoteBytesData<NOTE_PLAINTEXT_SIZE>;
+/// The byte encoding of an encrypted Sapling note plaintext.
+pub type NoteCiphertextBytes = NoteBytesData<ENC_CIPHERTEXT_SIZE>;
+/// The byte encoding of a compact Sapling note plaintext.
+pub type CompactNotePlaintextBytes = NoteBytesData<COMPACT_NOTE_SIZE>;
+/// The byte encoding of a compact Sapling note ciphertext.
+///
+/// A compact ciphertext carries no AEAD tag, so it is the same size as the compact
+/// plaintext it encrypts.
+pub type CompactNoteCiphertextBytes = NoteBytesData<COMPACT_NOTE_SIZE>;
 
 pub const KDF_SAPLING_PERSONALIZATION: &[u8; 16] = b"Zcash_SaplingKDF";
 pub const PRF_OCK_PERSONALIZATION: &[u8; 16] = b"Zcash_Derive_ock";
@@ -268,7 +280,7 @@ impl Domain for SaplingDomain {
         ivk: &Self::IncomingViewingKey,
         plaintext: &[u8],
     ) -> Option<(Self::Note, Self::Recipient)> {
-        sapling_parse_note_plaintext_without_memo(self, plaintext, |diversifier| {
+        sapling_parse_note_plaintext_without_memo(self, plaintext.as_ref(), |diversifier| {
             DiversifiedTransmissionKey::derive(ivk, diversifier)
         })
     }
@@ -389,21 +401,20 @@ impl ShieldedOutput<SaplingDomain> for CompactOutputDescription {
 /// # Examples
 ///
 /// ```
-/// use ff::Field;
-/// use rand_core::OsRng;
+/// use rand::rngs::SysRng;
+/// use rand_core::UnwrapErr;
 /// use sapling_crypto::{
 ///     keys::OutgoingViewingKey,
 ///     note_encryption::{sapling_note_encryption, Zip212Enforcement, MEMO_SIZE},
 ///     util::generate_random_rseed,
 ///     value::{NoteValue, ValueCommitTrapdoor, ValueCommitment},
-///     Diversifier, PaymentAddress, Rseed, SaplingIvk,
+///     zip32::ExtendedSpendingKey,
 /// };
 ///
-/// let mut rng = OsRng;
+/// let mut rng = UnwrapErr(SysRng);
 ///
-/// let ivk = SaplingIvk(jubjub::Scalar::random(&mut rng));
-/// let diversifier = Diversifier([0; 11]);
-/// let to = ivk.to_payment_address(diversifier).unwrap();
+/// let extsk = ExtendedSpendingKey::master(&[0; 32]).unwrap();
+/// let (_, to) = extsk.default_address();
 /// let ovk = Some(OutgoingViewingKey([0; 32]));
 ///
 /// let value = NoteValue::from_raw(1000);
@@ -420,7 +431,7 @@ impl ShieldedOutput<SaplingDomain> for CompactOutputDescription {
 /// let encCiphertext = enc.encrypt_note_plaintext();
 /// let outCiphertext = enc.encrypt_outgoing_plaintext(&cv, &cmu, &mut rng);
 /// ```
-pub fn sapling_note_encryption<R: RngCore>(
+pub fn sapling_note_encryption<R: Rng>(
     ovk: Option<OutgoingViewingKey>,
     note: Note,
     memo: [u8; MEMO_SIZE],
@@ -495,15 +506,13 @@ pub fn try_sapling_output_recovery(
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
-    use chacha20poly1305::{
-        aead::{AeadInPlace, KeyInit},
-        ChaCha20Poly1305,
-    };
+    use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
     use ff::{Field, PrimeField};
     use group::Group;
     use group::GroupEncoding;
-    use rand_core::OsRng;
-    use rand_core::{CryptoRng, RngCore};
+    use rand::rngs::SysRng;
+    use rand_core::UnwrapErr;
+    use rand_core::{CryptoRng, Rng};
 
     use zcash_note_encryption::{
         batch, EphemeralKeyBytes, NoteEncryption, OutgoingCipherKey, OUT_CIPHERTEXT_SIZE,
@@ -514,7 +523,7 @@ mod tests {
         prf_ock, sapling_note_encryption, try_sapling_compact_note_decryption,
         try_sapling_note_decryption, try_sapling_output_recovery,
         try_sapling_output_recovery_with_ock, CompactOutputDescription, NoteBytesData,
-        SaplingDomain, Zip212Enforcement, MEMO_SIZE,
+        SaplingDomain, Zip212Enforcement, ENC_CIPHERTEXT_SIZE, MEMO_SIZE, NOTE_PLAINTEXT_SIZE,
     };
 
     use crate::{
@@ -522,13 +531,13 @@ mod tests {
         constants::GROTH_PROOF_SIZE,
         keys::{DiversifiedTransmissionKey, EphemeralSecretKey, OutgoingViewingKey},
         note::ExtractedNoteCommitment,
-        note_encryption::{PreparedIncomingViewingKey, ENC_CIPHERTEXT_SIZE, NOTE_PLAINTEXT_SIZE},
+        note_encryption::PreparedIncomingViewingKey,
         util::generate_random_rseed,
         value::{NoteValue, ValueCommitTrapdoor, ValueCommitment},
         Diversifier, PaymentAddress, Rseed, SaplingIvk,
     };
 
-    fn random_enc_ciphertext<R: RngCore + CryptoRng>(
+    fn random_enc_ciphertext<R: Rng + CryptoRng>(
         zip212_enforcement: Zip212Enforcement,
         mut rng: &mut R,
     ) -> (
@@ -537,7 +546,7 @@ mod tests {
         PreparedIncomingViewingKey,
         OutputDescription<GrothProofBytes>,
     ) {
-        let ivk = SaplingIvk(jubjub::Fr::random(&mut rng));
+        let ivk = SaplingIvk::random(&mut rng);
         let prepared_ivk = PreparedIncomingViewingKey::new(&ivk);
 
         let (ovk, ock, output) = random_enc_ciphertext_with(&ivk, zip212_enforcement, rng);
@@ -561,7 +570,7 @@ mod tests {
         (ovk, ock, prepared_ivk, output)
     }
 
-    fn random_enc_ciphertext_with<R: RngCore + CryptoRng>(
+    fn random_enc_ciphertext_with<R: Rng + CryptoRng>(
         ivk: &SaplingIvk,
         zip212_enforcement: Zip212Enforcement,
         mut rng: &mut R,
@@ -614,19 +623,21 @@ mod tests {
         let mut op = [0; OUT_PLAINTEXT_SIZE];
         op.copy_from_slice(&out_ciphertext[..OUT_PLAINTEXT_SIZE]);
 
-        ChaCha20Poly1305::new(ock.as_ref().into())
-            .decrypt_in_place_detached(
-                [0u8; 12][..].into(),
+        ChaCha20Poly1305::new_from_slice(ock.as_ref())
+            .unwrap()
+            .decrypt_inout_detached(
+                &Nonce::default(),
                 &[],
-                &mut op,
-                out_ciphertext[OUT_PLAINTEXT_SIZE..].into(),
+                (&mut op[..]).into(),
+                &Tag::try_from(&out_ciphertext[OUT_PLAINTEXT_SIZE..]).unwrap(),
             )
             .unwrap();
 
         modify_plaintext(&mut op);
 
-        let tag = ChaCha20Poly1305::new(ock.as_ref().into())
-            .encrypt_in_place_detached([0u8; 12][..].into(), &[], &mut op)
+        let tag = ChaCha20Poly1305::new_from_slice(ock.as_ref())
+            .unwrap()
+            .encrypt_inout_detached(&Nonce::default(), &[], (&mut op[..]).into())
             .unwrap();
 
         let mut out_ciphertext = [0u8; OUT_CIPHERTEXT_SIZE];
@@ -649,12 +660,13 @@ mod tests {
         let mut op = [0; OUT_PLAINTEXT_SIZE];
         op.copy_from_slice(&out_ciphertext[..OUT_PLAINTEXT_SIZE]);
 
-        ChaCha20Poly1305::new(ock.as_ref().into())
-            .decrypt_in_place_detached(
-                [0u8; 12][..].into(),
+        ChaCha20Poly1305::new_from_slice(ock.as_ref())
+            .unwrap()
+            .decrypt_inout_detached(
+                &Nonce::default(),
                 &[],
-                &mut op,
-                out_ciphertext[OUT_PLAINTEXT_SIZE..].into(),
+                (&mut op[..]).into(),
+                &Tag::try_from(&out_ciphertext[OUT_PLAINTEXT_SIZE..]).unwrap(),
             )
             .unwrap();
 
@@ -668,19 +680,21 @@ mod tests {
         let mut plaintext = [0; NOTE_PLAINTEXT_SIZE];
         plaintext.copy_from_slice(&enc_ciphertext.as_ref()[..NOTE_PLAINTEXT_SIZE]);
 
-        ChaCha20Poly1305::new(key.as_bytes().into())
-            .decrypt_in_place_detached(
-                [0u8; 12][..].into(),
+        ChaCha20Poly1305::new_from_slice(key.as_bytes())
+            .unwrap()
+            .decrypt_inout_detached(
+                &Nonce::default(),
                 &[],
-                &mut plaintext,
-                enc_ciphertext.as_ref()[NOTE_PLAINTEXT_SIZE..].into(),
+                (&mut plaintext[..]).into(),
+                &Tag::try_from(&enc_ciphertext.as_ref()[NOTE_PLAINTEXT_SIZE..]).unwrap(),
             )
             .unwrap();
 
         modify_plaintext(&mut plaintext);
 
-        let tag = ChaCha20Poly1305::new(key.as_ref().into())
-            .encrypt_in_place_detached([0u8; 12][..].into(), &[], &mut plaintext)
+        let tag = ChaCha20Poly1305::new_from_slice(key.as_ref())
+            .unwrap()
+            .encrypt_inout_detached(&Nonce::default(), &[], (&mut plaintext[..]).into())
             .unwrap();
 
         let mut enc_ciphertext = [0u8; ENC_CIPHERTEXT_SIZE];
@@ -725,7 +739,7 @@ mod tests {
 
     #[test]
     fn decryption_with_invalid_ivk() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -737,7 +751,7 @@ mod tests {
 
             assert_eq!(
                 try_sapling_note_decryption(
-                    &PreparedIncomingViewingKey::new(&SaplingIvk(jubjub::Fr::random(&mut rng))),
+                    &PreparedIncomingViewingKey::new(&SaplingIvk::random(&mut rng)),
                     &output,
                     zip212_enforcement,
                 ),
@@ -748,7 +762,7 @@ mod tests {
 
     #[test]
     fn decryption_with_invalid_epk() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -769,7 +783,7 @@ mod tests {
 
     #[test]
     fn decryption_with_invalid_cmu() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -791,7 +805,7 @@ mod tests {
 
     #[test]
     fn decryption_with_invalid_tag() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -811,7 +825,7 @@ mod tests {
 
     #[test]
     fn decryption_with_invalid_version_byte() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -840,7 +854,7 @@ mod tests {
 
     #[test]
     fn decryption_with_invalid_diversifier() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -868,7 +882,7 @@ mod tests {
 
     #[test]
     fn decryption_with_incorrect_diversifier() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -897,7 +911,7 @@ mod tests {
 
     #[test]
     fn compact_decryption_with_invalid_ivk() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -909,7 +923,7 @@ mod tests {
 
             assert_eq!(
                 try_sapling_compact_note_decryption(
-                    &PreparedIncomingViewingKey::new(&SaplingIvk(jubjub::Fr::random(&mut rng))),
+                    &PreparedIncomingViewingKey::new(&SaplingIvk::random(&mut rng)),
                     &CompactOutputDescription::from(output),
                     zip212_enforcement,
                 ),
@@ -920,7 +934,7 @@ mod tests {
 
     #[test]
     fn compact_decryption_with_invalid_epk() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -944,7 +958,7 @@ mod tests {
 
     #[test]
     fn compact_decryption_with_invalid_cmu() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -970,7 +984,7 @@ mod tests {
 
     #[test]
     fn compact_decryption_with_invalid_version_byte() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1003,7 +1017,7 @@ mod tests {
 
     #[test]
     fn compact_decryption_with_invalid_diversifier() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1035,7 +1049,7 @@ mod tests {
 
     #[test]
     fn compact_decryption_with_incorrect_diversifier() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1067,7 +1081,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_ovk() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1087,7 +1101,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_ock() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1110,7 +1124,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_cv() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1133,7 +1147,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_cmu() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1160,7 +1174,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_epk() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1185,7 +1199,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_enc_tag() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1209,7 +1223,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_out_tag() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1233,7 +1247,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_version_byte() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1266,7 +1280,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_diversifier() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1298,7 +1312,7 @@ mod tests {
 
     #[test]
     fn recovery_with_incorrect_diversifier() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1330,7 +1344,7 @@ mod tests {
 
     #[test]
     fn recovery_with_invalid_pk_d() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_states = [
             Zip212Enforcement::Off,
             Zip212Enforcement::GracePeriod,
@@ -1340,13 +1354,18 @@ mod tests {
         for zip212_enforcement in zip212_states {
             let (ovk, ock, _, mut output) = random_enc_ciphertext(zip212_enforcement, &mut rng);
 
+            // A pk_d unrelated to the note, so that recovery must reject the output.
+            // Drawn outside the closure below because that closure is `Fn`, and so
+            // cannot borrow the rng mutably.
+            let invalid_pk_d = jubjub::ExtendedPoint::random(&mut rng).to_bytes();
+
             *output.out_ciphertext_mut() = reencrypt_out_ciphertext(
                 &ovk,
                 output.cv(),
                 output.cmu(),
                 output.ephemeral_key(),
                 output.out_ciphertext(),
-                |pt| pt[0..32].copy_from_slice(&jubjub::ExtendedPoint::random(rng).to_bytes()),
+                |pt| pt[0..32].copy_from_slice(&invalid_pk_d),
             );
             assert_eq!(
                 try_sapling_output_recovery(&ovk, &output, zip212_enforcement),
@@ -1394,7 +1413,7 @@ mod tests {
             // Load the test vector components
             //
 
-            let ivk = PreparedIncomingViewingKey::new(&SaplingIvk(read_jubjub_scalar!(tv.ivk)));
+            let ivk = PreparedIncomingViewingKey::new(&SaplingIvk::from_bytes(&tv.ivk).unwrap());
             let pk_d = read_pk_d!(tv.default_pk_d);
             let rcm = read_jubjub_scalar!(tv.rcm);
             let cv = read_cv!(tv.cv);
@@ -1502,7 +1521,7 @@ mod tests {
 
             assert_eq!(ne.encrypt_note_plaintext().as_ref(), &tv.c_enc[..]);
             assert_eq!(
-                &ne.encrypt_outgoing_plaintext(&cv, &cmu, &mut OsRng)[..],
+                &ne.encrypt_outgoing_plaintext(&cv, &cmu, &mut UnwrapErr(SysRng))[..],
                 &tv.c_out[..]
             );
         }
@@ -1510,12 +1529,12 @@ mod tests {
 
     #[test]
     fn batching() {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let zip212_enforcement = Zip212Enforcement::On;
 
         // Test batch trial-decryption with multiple IVKs and outputs.
-        let invalid_ivk = PreparedIncomingViewingKey::new(&SaplingIvk(jubjub::Fr::random(rng)));
-        let valid_ivk = SaplingIvk(jubjub::Fr::random(rng));
+        let invalid_ivk = PreparedIncomingViewingKey::new(&SaplingIvk::random(&mut rng));
+        let valid_ivk = SaplingIvk::random(&mut rng);
         let outputs: Vec<_> = (0..10)
             .map(|_| {
                 (

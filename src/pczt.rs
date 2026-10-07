@@ -14,6 +14,7 @@ use crate::{
     bundle::GrothProofBytes,
     keys::SpendAuthorizingKey,
     note::ExtractedNoteCommitment,
+    note_encryption::ENC_CIPHERTEXT_SIZE,
     value::{NoteValue, ValueCommitTrapdoor, ValueCommitment, ValueSum},
     Anchor, MerklePath, Nullifier, PaymentAddress, ProofGenerationKey, Rseed,
 };
@@ -39,7 +40,6 @@ mod signer;
 pub use signer::SignerError;
 
 mod tx_extractor;
-use crate::note_encryption::ENC_CIPHERTEXT_SIZE;
 pub use tx_extractor::{TxExtractorError, Unbound};
 
 /// PCZT fields that are specific to producing the transaction's Sapling bundle (if any).

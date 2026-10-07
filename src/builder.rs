@@ -6,7 +6,7 @@ use core::{fmt, iter, marker::PhantomData};
 
 use group::ff::Field;
 use incrementalmerkletree::Position;
-use rand::{seq::SliceRandom, RngCore};
+use rand::{seq::SliceRandom, Rng};
 use rand_core::CryptoRng;
 use redjubjub::{Binding, SpendAuth};
 use zcash_note_encryption::EphemeralKeyBytes;
@@ -199,7 +199,7 @@ impl SpendInfo {
     /// Defined in [Zcash Protocol Spec § 4.8.2: Dummy Notes (Sapling)][saplingdummynotes].
     ///
     /// [saplingdummynotes]: https://zips.z.cash/protocol/protocol.pdf#saplingdummynotes
-    fn dummy<R: RngCore>(mut rng: R) -> Self {
+    fn dummy<R: Rng>(mut rng: R) -> Self {
         let (sk, _, note) = Note::dummy(&mut rng);
         let merkle_path = MerklePath::from_parts(
             iter::repeat_with(|| Node::from_scalar(jubjub::Base::random(&mut rng)))
@@ -210,10 +210,7 @@ impl SpendInfo {
         .expect("The path length corresponds to the length of the generated vector.");
 
         SpendInfo {
-            fvk: FullViewingKey {
-                vk: sk.proof_generation_key().to_viewing_key(),
-                ovk: sk.ovk,
-            },
+            fvk: FullViewingKey::from_expanded_spending_key(&sk),
             note,
             merkle_path,
             dummy_expsk: Some(sk),
@@ -229,7 +226,7 @@ impl SpendInfo {
         }
     }
 
-    fn prepare<R: RngCore>(self, rng: R) -> PreparedSpendInfo {
+    fn prepare<R: Rng>(self, rng: R) -> PreparedSpendInfo {
         PreparedSpendInfo {
             fvk: self.fvk,
             note: self.note,
@@ -250,7 +247,7 @@ struct PreparedSpendInfo {
 }
 
 impl PreparedSpendInfo {
-    fn build_inner<R: RngCore>(
+    fn build_inner<R: Rng>(
         &self,
         mut rng: R,
     ) -> (
@@ -263,20 +260,20 @@ impl PreparedSpendInfo {
         let alpha = jubjub::Fr::random(&mut rng);
         let cv = ValueCommitment::derive(self.note.value(), self.rcv.clone());
 
-        let ak = self.fvk.vk.ak.clone();
+        let ak = self.fvk.vk.ak().clone();
 
         // This is the result of the re-randomization, we compute it for the caller
         let rk = ak.randomize(&alpha);
 
         let nullifier = self
             .note
-            .nf(&self.fvk.vk.nk, u64::from(self.merkle_path.position()));
+            .nf(self.fvk.vk.nk(), u64::from(self.merkle_path.position()));
 
         (cv, nullifier, rk, alpha)
     }
 
     #[cfg(feature = "circuit")]
-    fn build<Pr: SpendProver, R: RngCore>(
+    fn build<Pr: SpendProver, R: Rng>(
         self,
         proof_generation_key: Option<ProofGenerationKey>,
         rng: R,
@@ -287,8 +284,7 @@ impl PreparedSpendInfo {
             (Some(_), Some(_)) => Err(Error::WrongSpendingKey),
             (None, None) => Err(Error::MissingSpendingKey),
         }?;
-        let expected_vk = proof_generation_key.to_viewing_key();
-        if (&expected_vk.ak, &expected_vk.nk) != (&self.fvk.vk.ak, &self.fvk.vk.nk) {
+        if proof_generation_key.to_viewing_key() != self.fvk.vk {
             return Err(Error::WrongSpendingKey);
         }
 
@@ -298,7 +294,7 @@ impl PreparedSpendInfo {
         let node = Node::from_cmu(&self.note.cmu());
         let anchor = *self.merkle_path.root(node).inner();
 
-        let ak = self.fvk.vk.ak.clone();
+        let ak = self.fvk.vk.ak().clone();
 
         let zkproof = Pr::prepare_circuit(
             proof_generation_key,
@@ -319,13 +315,13 @@ impl PreparedSpendInfo {
             rk,
             zkproof,
             SigningMetadata {
-                dummy_ask: self.dummy_expsk.map(|expsk| expsk.ask),
+                dummy_ask: self.dummy_expsk.map(|expsk| expsk.ask().clone()),
                 parts: SigningParts { ak, alpha },
             },
         ))
     }
 
-    fn into_pczt<R: RngCore>(self, rng: R) -> crate::pczt::Spend {
+    fn into_pczt<R: Rng>(self, rng: R) -> crate::pczt::Spend {
         let (cv, nullifier, rk, alpha) = self.build_inner(rng);
 
         crate::pczt::Spend {
@@ -345,7 +341,7 @@ impl PreparedSpendInfo {
             witness: Some(self.merkle_path),
             alpha: Some(alpha),
             zip32_derivation: None,
-            dummy_ask: self.dummy_expsk.map(|expsk| expsk.ask),
+            dummy_ask: self.dummy_expsk.map(|expsk| expsk.ask().clone()),
             proprietary: BTreeMap::new(),
         }
     }
@@ -389,13 +385,13 @@ impl OutputInfo {
     }
 
     /// Constructs a new dummy Sapling output.
-    pub fn dummy<R: RngCore>(mut rng: &mut R) -> Self {
+    pub fn dummy<R: Rng>(mut rng: &mut R) -> Self {
         // This is a dummy output
         let dummy_to = {
             let mut diversifier = Diversifier([0; 11]);
             loop {
                 rng.fill_bytes(&mut diversifier.0);
-                let dummy_ivk = SaplingIvk(jubjub::Fr::random(&mut rng));
+                let dummy_ivk = SaplingIvk::random(&mut rng);
                 if let Some(addr) = dummy_ivk.to_payment_address(diversifier) {
                     break addr;
                 }
@@ -405,7 +401,7 @@ impl OutputInfo {
         Self::new(None, dummy_to, NoteValue::ZERO, [0u8; 512])
     }
 
-    fn prepare<R: RngCore>(
+    fn prepare<R: Rng>(
         self,
         rng: &mut R,
         zip212_enforcement: Zip212Enforcement,
@@ -432,7 +428,7 @@ struct PreparedOutputInfo {
 }
 
 impl PreparedOutputInfo {
-    fn build_inner<P, R: RngCore>(
+    fn build_inner<P, R: Rng>(
         &self,
         zkproof: impl FnOnce(&EphemeralSecretKey) -> P,
         rng: &mut R,
@@ -453,7 +449,7 @@ impl PreparedOutputInfo {
 
         let cmu = self.note.cmu();
 
-        let enc_ciphertext = encryptor.encrypt_note_plaintext();
+        let enc_ciphertext = encryptor.encrypt_note_plaintext().0;
         let out_ciphertext = encryptor.encrypt_outgoing_plaintext(&cv, &cmu, rng);
 
         let epk = encryptor.epk();
@@ -462,17 +458,14 @@ impl PreparedOutputInfo {
             cv,
             cmu,
             epk.to_bytes(),
-            enc_ciphertext.0,
+            enc_ciphertext,
             out_ciphertext,
             zkproof,
         )
     }
 
     #[cfg(feature = "circuit")]
-    fn build<Pr: OutputProver, R: RngCore>(
-        self,
-        rng: &mut R,
-    ) -> OutputDescription<circuit::Output> {
+    fn build<Pr: OutputProver, R: Rng>(self, rng: &mut R) -> OutputDescription<circuit::Output> {
         let (cv, cmu, ephemeral_key, enc_ciphertext, out_ciphertext, zkproof) = self.build_inner(
             |esk| {
                 Pr::prepare_circuit(
@@ -496,7 +489,7 @@ impl PreparedOutputInfo {
         )
     }
 
-    fn into_pczt<R: RngCore>(self, rng: &mut R) -> crate::pczt::Output {
+    fn into_pczt<R: Rng>(self, rng: &mut R) -> crate::pczt::Output {
         let (cv, cmu, ephemeral_key, enc_ciphertext, out_ciphertext, _) =
             self.build_inner(|_| (), rng);
 
@@ -670,7 +663,7 @@ impl Builder {
 
     /// Constructs the Sapling bundle from the builder's accumulated state.
     #[cfg(feature = "circuit")]
-    pub fn build<SP: SpendProver, OP: OutputProver, R: RngCore, V: TryFrom<i64>>(
+    pub fn build<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
         self,
         extsks: &[ExtendedSpendingKey],
         rng: R,
@@ -690,7 +683,7 @@ impl Builder {
     /// metadata, for inclusion in a PCZT.
     pub fn build_for_pczt(
         self,
-        rng: impl RngCore,
+        rng: impl Rng,
     ) -> Result<(crate::pczt::Bundle, SaplingMetadata), Error> {
         match self.zip212_enforcement {
             Zip212Enforcement::Off | Zip212Enforcement::GracePeriod => {
@@ -733,7 +726,7 @@ impl Builder {
 /// Constructs a new Sapling transaction bundle of the given type from the specified set of spends
 /// and outputs.
 #[cfg(feature = "circuit")]
-pub fn bundle<SP: SpendProver, OP: OutputProver, R: RngCore, V: TryFrom<i64>>(
+pub fn bundle<SP: SpendProver, OP: OutputProver, R: Rng, V: TryFrom<i64>>(
     rng: R,
     bundle_type: BundleType,
     zip212_enforcement: Zip212Enforcement,
@@ -772,7 +765,7 @@ pub fn bundle<SP: SpendProver, OP: OutputProver, R: RngCore, V: TryFrom<i64>>(
                             extsks.iter().find_map(|extsk| {
                                 let dfvk = extsk.to_diversifiable_full_viewing_key();
                                 (dfvk.fvk().to_bytes() == a.fvk.to_bytes())
-                                    .then(|| extsk.expsk.proof_generation_key())
+                                    .then(|| extsk.expsk().proof_generation_key())
                             })
                         })
                         .flatten();
@@ -812,7 +805,7 @@ pub fn bundle<SP: SpendProver, OP: OutputProver, R: RngCore, V: TryFrom<i64>>(
     )
 }
 
-fn build_bundle<B, R: RngCore>(
+fn build_bundle<B, R: Rng>(
     mut rng: R,
     bundle_type: BundleType,
     zip212_enforcement: Zip212Enforcement,
@@ -1004,7 +997,7 @@ impl<U: ProverProgress> ProverProgress for &mut U {
 }
 
 #[cfg(feature = "circuit")]
-struct CreateProofs<'a, SP: SpendProver, OP: OutputProver, R: RngCore, U: ProverProgress> {
+struct CreateProofs<'a, SP: SpendProver, OP: OutputProver, R: Rng, U: ProverProgress> {
     spend_prover: &'a SP,
     output_prover: &'a OP,
     rng: R,
@@ -1014,7 +1007,7 @@ struct CreateProofs<'a, SP: SpendProver, OP: OutputProver, R: RngCore, U: Prover
 }
 
 #[cfg(feature = "circuit")]
-impl<'a, SP: SpendProver, OP: OutputProver, R: RngCore, U: ProverProgress>
+impl<'a, SP: SpendProver, OP: OutputProver, R: Rng, U: ProverProgress>
     CreateProofs<'a, SP, OP, R, U>
 {
     fn new(
@@ -1072,7 +1065,7 @@ impl<S: InProgressSignatures, V> Bundle<InProgress<Unproven, S>, V> {
         self,
         spend_prover: &SP,
         output_prover: &OP,
-        rng: impl RngCore,
+        rng: impl Rng,
         progress_notifier: impl ProverProgress,
     ) -> Bundle<InProgress<Proven, S>, V> {
         let total_progress =
@@ -1168,7 +1161,7 @@ impl<P: InProgressProofs, V> Bundle<InProgress<P, Unsigned>, V> {
     /// Loads the sighash into this bundle, preparing it for signing.
     ///
     /// This API ensures that all signatures are created over the same sighash.
-    pub fn prepare<R: RngCore + CryptoRng>(
+    pub fn prepare<R: Rng + CryptoRng>(
         self,
         mut rng: R,
         sighash: [u8; 32],
@@ -1199,7 +1192,7 @@ impl<V> Bundle<InProgress<Proven, Unsigned>, V> {
     ///
     /// This is a helper method that wraps [`Bundle::prepare`], [`Bundle::sign`], and
     /// [`Bundle::finalize`].
-    pub fn apply_signatures<R: RngCore + CryptoRng>(
+    pub fn apply_signatures<R: Rng + CryptoRng>(
         self,
         mut rng: R,
         sighash: [u8; 32],
@@ -1218,7 +1211,7 @@ impl<P: InProgressProofs, V> Bundle<InProgress<P, PartiallyAuthorized>, V> {
     /// Signs this bundle with the given [`redjubjub::SigningKey`].
     ///
     /// This will apply signatures for all notes controlled by this spending key.
-    pub fn sign<R: RngCore + CryptoRng>(self, mut rng: R, ask: &SpendAuthorizingKey) -> Self {
+    pub fn sign<R: Rng + CryptoRng>(self, mut rng: R, ask: &SpendAuthorizingKey) -> Self {
         let expected_ak = ask.into();
         let sighash = self.authorization().sigs.sighash;
         self.map_authorization(
@@ -1380,7 +1373,11 @@ pub(crate) mod testing {
                         bundle.create_proofs(&MockSpendProver, &MockOutputProver, &mut rng, ());
 
                     bundle
-                        .apply_signatures(&mut rng, fake_sighash_bytes, &[extsk.expsk.ask])
+                        .apply_signatures(
+                            &mut rng,
+                            fake_sighash_bytes,
+                            &[extsk.expsk().ask().clone()],
+                        )
                         .unwrap()
                 },
             )
