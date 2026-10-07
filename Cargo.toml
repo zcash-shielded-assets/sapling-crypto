@@ -136,5 +136,5 @@ name = "pedersen_hash"
 harness = false
 
 [patch.crates-io]
-# Local integration dependency; replace with an immutable revision after publication.
-zcash_note_encryption = { path = "../../zcash_note_encryption-integration" }
+# Pin the production-compatible integration dependencies.
+zcash_note_encryption = { git = "https://github.com/zcash-shielded-assets/zcash_note_encryption.git", rev = "54d2360c3b16561d7c00167dc0af7358251469c9" }
