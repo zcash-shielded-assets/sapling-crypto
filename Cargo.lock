@@ -1980,6 +1980,7 @@ dependencies = [
 [[package]]
 name = "zcash_note_encryption"
 version = "0.5.1"
+source = "git+https://github.com/zcash-shielded-assets/zcash_note_encryption.git?rev=54d2360c3b16561d7c00167dc0af7358251469c9#54d2360c3b16561d7c00167dc0af7358251469c9"
 dependencies = [
  "chacha20",
  "chacha20poly1305",
