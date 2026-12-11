@@ -500,8 +500,12 @@ impl ExtendedSpendingKey {
     /// incoming viewing key of its external or internal full viewing key is zero. This
     /// has a negligible probability of occurring. ZIP 32 directs the caller to proceed
     /// with the next index in that case.
+    ///
+    /// Also returns `None` if this key is at depth 255, because the child's depth
+    /// would not fit in the single byte that ZIP 32 encodes it in.
     #[must_use]
     pub fn derive_child(&self, i: ChildIndex) -> Option<Self> {
+        let depth = self.depth.checked_add(1)?;
         let fvk = self.fvk();
         let mut tmp = {
             let le_i = i.index().to_le_bytes();
@@ -540,7 +544,7 @@ impl ExtendedSpendingKey {
 
         let xsk = expsk.and_then(|expsk| {
             Self::from_parts(
-                self.depth + 1,
+                depth,
                 FvkFingerprint::from(&fvk).tag(),
                 KeyIndex::Child(i),
                 ChainCode::new(c_i),
@@ -952,11 +956,9 @@ impl DiversifiableFullViewingKey {
             return Some((j_external, Scope::External));
         }
 
-        let j_internal = self
-            .internal_parts()
-            .1
-            .diversifier_index(addr.diversifier());
-        if self.address(j_internal).as_ref() == Some(addr) {
+        let (fvk_internal, dk_internal) = self.internal_parts();
+        let j_internal = dk_internal.diversifier_index(addr.diversifier());
+        if sapling_address(&fvk_internal, &dk_internal, j_internal).as_ref() == Some(addr) {
             return Some((j_internal, Scope::Internal));
         }
 
@@ -1075,6 +1077,19 @@ mod tests {
 
         let i_5h = ChildIndex::hardened(5);
         let _ = xsk_m.derive_child(i_5h).unwrap();
+    }
+
+    #[test]
+    fn derive_child_depth_overflow() {
+        let seed = [0; 32];
+        let mut xsk = ExtendedSpendingKey::master(&seed).unwrap();
+
+        let i_5h = ChildIndex::hardened(5);
+        for _ in 0..255 {
+            xsk = xsk.derive_child(i_5h).unwrap();
+        }
+        assert_eq!(xsk.depth, 255);
+        assert!(xsk.derive_child(i_5h).is_none());
     }
 
     #[test]
@@ -1242,6 +1257,27 @@ mod tests {
 
         let j_1 = DiversifierIndex::from([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(xfvk_m.address(j_1), None);
+    }
+
+    #[test]
+    fn decrypt_diversifier() {
+        let seed = [0; 32];
+        let xsk_m = ExtendedSpendingKey::master(&seed).unwrap();
+        let dfvk = xsk_m.to_diversifiable_full_viewing_key();
+
+        let (j_external, addr_external) = dfvk.default_address();
+        assert_eq!(
+            dfvk.decrypt_diversifier(&addr_external),
+            Some((j_external, Scope::External))
+        );
+
+        // The change address is derived from the internal FVK, so its diversifier
+        // index must be decrypted and verified against the internal parts.
+        let (j_internal, addr_internal) = dfvk.change_address();
+        assert_eq!(
+            dfvk.decrypt_diversifier(&addr_internal),
+            Some((j_internal, Scope::Internal))
+        );
     }
 
     #[test]

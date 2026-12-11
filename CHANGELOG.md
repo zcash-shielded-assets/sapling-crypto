@@ -9,7 +9,103 @@ and this library adheres to Rust's notion of
 
 ### ZSA integration
 - Preserve the fork's ciphertext-wrapper APIs and Ledger PCZT updater methods
-  while adopting the 0.9 dependency family.
+  while adopting the 0.10 dependency family.
+- `pczt::SpendUpdater::set_witness` is now the upstream method: it checks the note
+  position and returns a `Result`.
+
+## [0.10.0-pre.0] - 2026-12-08
+
+### Added
+- `sapling_crypto::circuit::{SpendVerifyingKey, OutputVerifyingKey}::{read, write}`
+- `sapling_crypto::builder::Builder::{new_with_anchor_deferred, add_spend_unwitnessed}`
+- `sapling_crypto::builder::Error::{AnchorDeferred, WitnessRequired, PositionOutOfRange}`
+- `sapling_crypto::pczt::Bundle::anchor_deferred`
+- `sapling_crypto::pczt::Updater::set_anchor`
+- `sapling_crypto::pczt::SpendUpdater::set_witness`
+- `sapling_crypto::pczt::ProverError::{AnchorDeferred, WitnessAnchorMismatch}`
+- `sapling_crypto::pczt::UpdaterError::{AnchorNotDeferred, SpendAlreadyProven,
+  MismatchedWitnessPosition}`
+- `sapling_crypto::pczt::Spend::position`
+- `sapling_crypto::pczt::ParseError::MismatchedWitnessPosition`
+- `sapling_crypto::pczt::TxExtractorError::AnchorDeferred`
+- `sapling_crypto::Bundle::{map_authorization_with_anchor, try_map_authorization_with_anchor}`
+- `sapling_crypto::Bundle::prepare_with_sighashes`
+- `sapling_crypto::Bundle::apply_signatures_with_sighashes`
+- `sapling_crypto::builder::Error::MismatchedSighashCount`
+- `sapling_crypto::BatchValidator::check_bundle_with_sighashes`
+- `sapling_crypto::pczt::Bundle::finalize_io_with_sighashes`
+- `sapling_crypto::pczt::IoFinalizerError::MismatchedSighashCount`
+- `sapling_crypto::Bundle<sapling_crypto::pczt::Unbound>::apply_binding_signature_with_sighashes`
+  (on the bundle returned by `sapling_crypto::pczt::Bundle::extract`)
+
+  The `*_with_sighashes` methods take one 32-byte signature message per spend,
+  ordered by spend position; those that produce a binding signature also take a
+  separate binding signature message. They support v7 transactions, whose
+  signature messages differ per spend. The existing shared-message methods
+  repeat their message across all spends and use it for the binding signature.
+
+  Callers of `sapling_crypto::pczt::Spend::sign` and
+  `sapling_crypto::pczt::Spend::apply_signature` must likewise pass the message
+  for that spend's index in v7 transactions, rather than a shared message.
+- `sapling_crypto::Node::combine_batch`
+- `impl {Clone, Copy} for sapling_crypto::bundle::EffectsOnly`
+
+### Changed
+- Migrated to `incrementalmerkletree 0.9.1`.
+- `bundle::Authorization` requires an `Anchor` associated type. Complete states
+  use `bls12_381::Scalar`; `EffectsOnly` uses `Option<bls12_381::Scalar>`.
+  `SpendDescription::{from_parts, anchor}` use that representation.
+- `sapling_crypto::Bundle::{map_authorization, try_map_authorization}` require
+  the target authorization's `Anchor` type to equal the source's. To change the
+  anchor representation, use `map_authorization_with_anchor` or
+  `try_map_authorization_with_anchor`.
+- `sapling_crypto::pczt::Bundle::parse` takes its `anchor` as an
+  `Option<[u8; 32]>`. An absent anchor yields a bundle whose anchor is deferred
+  (ZIP 374).
+- `sapling_crypto::pczt::Spend::parse` takes the spent note's `position`, which
+  must agree with the `witness` when both are provided.
+- `sapling_crypto::pczt::Spend::verify_nullifier` reads the note position from
+  `position`, falling back to `witness`, so it no longer requires a witness.
+- `multicore` now requires `std` and Rayon, including when `circuit` is disabled.
+  Builds for targets without `std` must disable default features and leave
+  `multicore` disabled.
+- Pedersen hashing and Merkle hashing share window tables initialized per
+  generator. Merkle-only workloads initialize about 3 MiB, note commitments
+  about 4 MiB, and maximum-length inputs about 6 MiB, excluding allocator
+  overhead. Outputs are unchanged. The public `PEDERSEN_HASH_EXP_TABLE` remains
+  available, but hashing no longer initializes it. Table construction can
+  increase first-call latency; steady-state hashing avoids that cost.
+- `sapling_crypto::Node` now overrides
+  `incrementalmerkletree::Hashable::combine_pairs`, which the batch methods of
+  `incrementalmerkletree::frontier` (such as `Frontier::append_batch`) call once
+  per tree level. With `multicore` (enabled by default):
+  - A batch of fewer than 64 pairs is hashed on the calling thread and does not
+    touch `rayon`.
+  - A batch of 64 or more pairs is hashed on the current `rayon` thread pool.
+    When the caller is not on a `rayon` worker thread, that is the global pool,
+    and the call creates it if it does not exist yet. A global pool created this
+    way uses rayon's default configuration, and a later
+    `rayon::ThreadPoolBuilder::build_global` call then fails. To choose the
+    pool, call `build_global` first or run the call inside
+    `rayon::ThreadPool::install`. To keep all hashing on the calling thread, disable `multicore`.
+  - Deadlock hazard: code running on a `rayon` worker thread must not hold a
+    lock (for example a mutex around a database connection or wallet) across a
+    wide batch if another task in the same pool can take that lock. While the
+    batch waits for its chunks, rayon lets the worker run other tasks of the
+    pool. If one of them blocks on the lock, the batch never completes and the
+    lock is never released. Switching pools with `ThreadPool::install` does not
+    remove this hazard: the calling worker can still run tasks from its original
+    pool while waiting for the other pool. Release the lock before the call, call
+    from a thread that is not a `rayon` worker, or call `Node::combine_batch`
+    directly without wrapping it in `ThreadPool::install`.
+
+### Fixed
+- `sapling_crypto::zip32::DiversifiableFullViewingKey::decrypt_diversifier` now
+  returns `Some((j, Scope::Internal))` for internal (change) addresses. It
+  previously returned `None` for every internal address.
+- `sapling_crypto::zip32::ExtendedSpendingKey::derive_child` now returns `None`
+  for a key at depth 255, instead of panicking (in debug builds) or wrapping the
+  child's depth around to 0 (in release builds).
 
 ## [0.9.0] - 2026-09-30
 
